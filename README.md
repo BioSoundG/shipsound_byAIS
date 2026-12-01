@@ -83,6 +83,122 @@ Key audio processing parameters include:
 
 ## Usage
 
+To load existing AIS CSVs and manually cut ship recordings:
+
+```bash
+python load_ship_data.py -a AIS_CSV_DIR --ship-root SHIP_WAV_ROOT -o ais_matched_metadata
+```
+
+The AIS folder must contain CSV files directly. The ship recording root is the
+parent of the device/date folders, with this layout:
+
+```text
+SHIP_WAV_ROOT/
+  8782.240906/
+    ship_1/
+      ship_1.wav
+      ship_1.toml
+    ship_2/
+      ship_2.wav
+      ship_2.toml
+  8782.240907/
+    ship_3/
+      ship_3.wav
+      ship_3.toml
+```
+
+The script combines AIS rows using the existing column normalization and retains
+the originating CSV in `source_csv`. Each recording retains its device ID, folder
+date, complete TOML metadata, file paths, and WAV sample rate, channel count, and
+duration. WAVs are paired using `source_info.cut_source_name`, falling back to
+the TOML filename with a `.wav` extension when that field is absent. If the
+declared WAV is missing but the same-stem WAV exists, it is used with a warning;
+otherwise, a folder containing exactly one TOML and one WAV can also be paired
+with a warning. The original metadata is retained. Invalid inputs or missing
+WAV/TOML pairs stop processing with the affected path. Add `--skip-errors` (or
+`skip_errors=True` when calling `load_inputs`) to warn and continue past unreadable
+ship recordings; AIS read errors still stop processing.
+
+WAV headers are read initially to avoid loading large recordings into memory.
+For subsequent processing, import `load_inputs` and read samples as needed:
+
+```python
+from load_ship_data import load_inputs
+
+inputs = load_inputs("AIS_CSV_DIR", "SHIP_WAV_ROOT")
+ais_data = inputs.ais_data
+recording = inputs.ship_recordings[0]
+metadata = recording.metadata
+audio, sample_rate = recording.read_audio(0, min(recording.sample_rate, recording.frames))
+```
+
+`read_audio` uses sample frame indices, with an exclusive stop, and returns a
+float32 array shaped `(frames, channels)` plus its sample rate. Calling it without
+arguments reads the full recording.
+
+The command also matches each clip to the vessel that comes closest to the
+recording position during its annotated interval. It derives the interval from
+the TOML fields (both counts are interpreted as sample frames):
+
+```text
+clip_start = mother_source_start_time + cut_source_start_time_in_mother_source / fs
+clip_end   = clip_start + duration / fs
+```
+
+`fs` comes from `observation_info.record_info.fs`, falling back to the WAV sample
+rate when absent. Interval duration follows `source_info.duration`, including
+when it differs from the physical WAV duration. Timezone-naive source timestamps
+use `observation_info.date_info.time_zone` (`JST` is supported); AIS timestamps are
+UTC. The comparison always uses UTC.
+
+AIS observations are validated, deduplicated by MMSI/time, and sorted by vessel
+and timestamp. The closest approach is selected from observations within the
+clip and interpolated segments crossing it. Linear interpolation uses a local
+plane to estimate closest approach and Haversine distance to evaluate it. AIS
+gaps above 300 seconds are excluded from interpolation; change the limit with
+`--max-interpolation-gap-seconds`. Positions are never extrapolated beyond the
+available track. Distance includes recording depth; horizontal distance is also
+reported. Vessel attributes come from the nearest supporting AIS observation.
+
+The command writes the following structure under the output directory:
+
+```text
+ais_matched_metadata/
+  ais_match_summary.csv
+  8782.240906/
+    ship_1/
+      ship_1_ais.toml
+    ship_2/
+      ship_2_ais.toml
+  8782.240907/
+    ship_3/
+      ship_3_ais.toml
+```
+
+Matched copies use the same `source_info` format as the existing audio-cutting
+pipeline: `category = 1`, `sound_source = "vessel_type(vessel_name)"`,
+`reliability = 2`, `condition = "Ship distance: 123.45m"`, and an `appendix`
+containing `mmsi`, `vessel_type`, `length`, `width`, `min_distance_m`, and
+`min_distance_time` in that order. Missing vessel attributes become `Unknown`.
+The closest time uses the recording timezone and `YYYY-MM-DDTHH:MM:SS` format.
+As in the existing pipeline, this replaces the copy's original `appendix` with
+vessel information. Other metadata values are retained, and the source TOML is
+unchanged. Matched copies are serialized with the same TOML writer as the
+existing pipeline; comments and whitespace may be reformatted.
+
+If no suitable AIS positions exist, an unchanged copy is written. The summary
+CSV records `matched = false` and the reason, and also retains detailed match
+positions, supporting AIS timestamps, and original file paths. Existing output
+TOMLs are not overwritten; choose a new output directory for another run.
+
+To use the matching stage from Python:
+
+```python
+from ship_ais_matching import annotate_recordings
+
+summary = annotate_recordings(inputs, "ais_matched_metadata", skip_errors=True)
+```
+
 To execute the pipeline, run the `main.py` script, providing the necessary command-line arguments:
 
 ```bash

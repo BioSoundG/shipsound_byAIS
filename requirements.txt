@@ -26,4 +26,5 @@ six==1.16.0
 soundfile==0.12.1
 threadpoolctl==3.2.0
 tomli==2.2.1
+tomli_w==1.2.0
 tzdata==2024.1

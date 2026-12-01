@@ -125,16 +125,8 @@ def cut_wav_file(
         return len(data0), False, metadata_for_dis, None
 
 
-def update_metadata_and_save_toml(meta_d, distance, wav_name, output_dir):
-    """
-    メタデータを更新し、TOMLファイルを保存する
-
-    Args:
-        meta_d (dict): 更新するメタデータ
-        distance (pd.Series): 船舶の距離情報
-        wav_name (str): 生成されたWAVファイル名
-        output_dir (str): 出力ディレクトリ
-    """
+def update_vessel_metadata(meta_d, distance):
+    """既存のsource_info形式で船舶情報を設定する。"""
     # Set the vessel sound source information
     # Category for vessel sounds is Anthrophony (1)
     meta_d["source_info"]["category"] = 1
@@ -180,6 +172,11 @@ def update_metadata_and_save_toml(meta_d, distance, wav_name, output_dir):
 
     # Set appendix with vessel information
     meta_d["source_info"]["appendix"] = vessel_info_str
+
+
+def update_metadata_and_save_toml(meta_d, distance, wav_name, output_dir):
+    """メタデータを更新し、TOMLファイルを保存する。"""
+    update_vessel_metadata(meta_d, distance)
 
     # TOMLファイルを生成して保存
     wav_output_dir = os.path.join(output_dir, "wav")

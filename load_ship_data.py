@@ -1,0 +1,261 @@
+"""Load AIS/ship folders and write TOML copies with closest-vessel information."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import warnings
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import tomli
+
+from data_processing import read_ais
+
+
+DEVICE_DATE_PATTERN = re.compile(r"(?P<device_id>\d+)\.(?P<date>\d{6})")
+
+
+@dataclass
+class ShipRecording:
+    """One ship recording, its complete TOML metadata, and WAV header data."""
+
+    device_id: str
+    recording_date: date
+    ship_dir: Path
+    wav_path: Path
+    toml_path: Path
+    metadata: dict[str, Any]
+    sample_rate: int
+    channels: int
+    frames: int
+
+    @property
+    def duration_seconds(self) -> float:
+        return self.frames / self.sample_rate
+
+    def read_audio(
+        self, start_frame: int = 0, stop_frame: int | None = None
+    ) -> tuple[np.ndarray, int]:
+        """Read float32 samples as (frames, channels); stop_frame is exclusive."""
+        end = self.frames if stop_frame is None else stop_frame
+        if not 0 <= start_frame <= end <= self.frames:
+            raise ValueError(
+                f"Invalid frame range [{start_frame}, {end}) for {self.frames} frames."
+            )
+        return sf.read(
+            str(self.wav_path),
+            start=start_frame,
+            stop=end,
+            dtype="float32",
+            always_2d=True,
+        )
+
+
+@dataclass
+class LoadedInputs:
+    """Input data retained for subsequent processing without matching vessels yet."""
+
+    ais_files: list[Path]
+    ais_data: pd.DataFrame
+    ship_recordings: list[ShipRecording]
+
+
+def _require_directory(folder: str | Path) -> Path:
+    path = Path(folder).expanduser().resolve()
+    if not path.is_dir():
+        raise NotADirectoryError(f"Input directory does not exist: {path}")
+    return path
+
+
+def load_ais_folder(ais_folder: str | Path) -> tuple[list[Path], pd.DataFrame]:
+    """Read CSVs directly inside the AIS folder, preserving every input row."""
+    folder = _require_directory(ais_folder)
+    csv_paths = sorted(
+        path for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() == ".csv"
+    )
+    if not csv_paths:
+        raise FileNotFoundError(f"No AIS CSV files found in: {folder}")
+
+    frames = []
+    for csv_path in csv_paths:
+        try:
+            frame = read_ais(str(csv_path))
+            required_columns = {"mmsi", "dt_pos_utc", "latitude", "longitude"}
+            missing = required_columns - set(frame.columns)
+            if missing:
+                raise ValueError(f"Missing AIS columns: {', '.join(sorted(missing))}")
+        except (OSError, ValueError, pd.errors.ParserError) as exc:
+            raise ValueError(f"Failed to read AIS CSV {csv_path}: {exc}") from exc
+        frame["source_csv"] = str(csv_path)
+        frames.append(frame)
+
+    return csv_paths, pd.concat(frames, ignore_index=True, sort=False)
+
+
+def _load_ship_recording(
+    toml_path: Path, device_id: str, recording_date: date
+) -> ShipRecording:
+    try:
+        # utf-8-sig also accepts metadata saved with a UTF-8 BOM on Windows.
+        metadata = tomli.loads(toml_path.read_text(encoding="utf-8-sig"))
+        source_info = metadata.get("source_info", {})
+        wav_name = source_info.get("cut_source_name", toml_path.with_suffix(".wav").name)
+        if (
+            not isinstance(wav_name, str)
+            or Path(wav_name).name != wav_name
+            or Path(wav_name).suffix.lower() != ".wav"
+        ):
+            raise ValueError("source_info.cut_source_name must be a WAV filename")
+        wav_path = toml_path.parent / wav_name
+        if not wav_path.is_file():
+            fallback = toml_path.with_suffix(".wav")
+            if not fallback.is_file():
+                files = [path for path in toml_path.parent.iterdir() if path.is_file()]
+                wav_files = [path for path in files if path.suffix.lower() == ".wav"]
+                toml_files = [path for path in files if path.suffix.lower() == ".toml"]
+                if len(wav_files) == 1 and len(toml_files) == 1:
+                    fallback = wav_files[0]
+            if fallback.is_file():
+                warnings.warn(
+                    f"WAV filename mismatch in {toml_path}: {wav_name!r} does not exist; "
+                    f"using {fallback.name!r}.",
+                    stacklevel=2,
+                )
+                wav_path = fallback
+        if not wav_path.is_file():
+            raise FileNotFoundError(f"Paired WAV file does not exist: {wav_path}")
+        info = sf.info(str(wav_path))
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        raise ValueError(f"Failed to load ship metadata/WAV {toml_path}: {exc}") from exc
+
+    return ShipRecording(
+        device_id=device_id,
+        recording_date=recording_date,
+        ship_dir=toml_path.parent,
+        wav_path=wav_path,
+        toml_path=toml_path,
+        metadata=metadata,
+        sample_rate=info.samplerate,
+        channels=info.channels,
+        frames=info.frames,
+    )
+
+
+def load_ship_recordings(
+    ship_wav_folder: str | Path, *, skip_errors: bool = False
+) -> list[ShipRecording]:
+    """Load <device ID>.<YYMMDD>/ship_*/<metadata>.toml and its paired WAV."""
+    folder = _require_directory(ship_wav_folder)
+    recordings = []
+    for device_dir in sorted(folder.iterdir()):
+        if not device_dir.is_dir():
+            continue
+        match = DEVICE_DATE_PATTERN.fullmatch(device_dir.name)
+        if match is None:
+            continue
+        try:
+            recording_date = datetime.strptime(match["date"], "%y%m%d").date()
+        except ValueError as exc:
+            raise ValueError(f"Invalid recording date in directory: {device_dir}") from exc
+
+        for ship_dir in sorted(device_dir.iterdir()):
+            if not ship_dir.is_dir() or not ship_dir.name.startswith("ship_"):
+                continue
+            toml_paths = sorted(
+                path for path in ship_dir.iterdir()
+                if path.is_file() and path.suffix.lower() == ".toml"
+            )
+            if not toml_paths:
+                message = f"No metadata TOML found in ship directory: {ship_dir}"
+                if not skip_errors:
+                    raise FileNotFoundError(message)
+                warnings.warn(f"Skipping ship directory: {message}", stacklevel=2)
+                continue
+            for toml_path in toml_paths:
+                try:
+                    recording = _load_ship_recording(
+                        toml_path, match["device_id"], recording_date
+                    )
+                except (OSError, ValueError) as exc:
+                    if not skip_errors:
+                        raise
+                    warnings.warn(f"Skipping ship recording: {exc}", stacklevel=2)
+                    continue
+                recordings.append(recording)
+
+    if not recordings:
+        raise FileNotFoundError(
+            f"No ship WAV/TOML pairs found under <device ID>.<YYMMDD>/ship_* in: {folder}"
+        )
+    return recordings
+
+
+def load_inputs(
+    ais_folder: str | Path, ship_wav_folder: str | Path, *, skip_errors: bool = False
+) -> LoadedInputs:
+    """Load both input folders; waveforms can then be read per recording."""
+    ais_folder = _require_directory(ais_folder)
+    ship_wav_folder = _require_directory(ship_wav_folder)
+    ais_files, ais_data = load_ais_folder(ais_folder)
+    return LoadedInputs(
+        ais_files, ais_data, load_ship_recordings(ship_wav_folder, skip_errors=skip_errors)
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "-a", "--ais-folder", required=True, type=Path,
+        help="Folder containing AIS CSV files (direct children).",
+    )
+    parser.add_argument(
+        "-s", "--ship-root", "--ship-wav-folder", dest="ship_wav_folder", required=True, type=Path,
+        help="Parent folder containing multiple device ID.YYMMDD/ship_* directories.",
+    )
+    parser.add_argument(
+        "-o", "--output-dir", type=Path, default=Path("ais_matched_metadata"),
+        help="Destination for TOML copies and a summary CSV (default: ais_matched_metadata).",
+    )
+    parser.add_argument(
+        "--max-interpolation-gap-seconds", type=float, default=300.0,
+        help="Maximum gap between AIS fixes to interpolate (default: 300 seconds).",
+    )
+    parser.add_argument(
+        "--skip-errors", action="store_true",
+        help="Skip unreadable ship recordings with warnings; AIS errors still stop processing.",
+    )
+    args = parser.parse_args(argv)
+    try:
+        from ship_ais_matching import annotate_recordings
+
+        inputs = load_inputs(args.ais_folder, args.ship_wav_folder, skip_errors=args.skip_errors)
+        summary = annotate_recordings(
+            inputs, args.output_dir,
+            max_gap_seconds=args.max_interpolation_gap_seconds,
+            skip_errors=args.skip_errors,
+        )
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+
+    print(f"AIS CSV files: {len(inputs.ais_files)}")
+    print(f"AIS rows: {len(inputs.ais_data):,}")
+    print(f"Ship recordings: {len(inputs.ship_recordings)}")
+    written = summary["output_file"].notna()
+    matched = summary["matched"].fillna(False).astype(bool)
+    print(f"Device/date folders: {len({r.ship_dir.parent for r in inputs.ship_recordings})}")
+    print(f"TOML copies: {int(written.sum())}")
+    print(f"Matched vessels: {int(matched.sum())}")
+    print(f"Unmatched recordings: {int((written & ~matched).sum())}")
+    print(f"Output directory: {args.output_dir.resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
