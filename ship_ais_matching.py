@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import os
 import re
+import shutil
+import tempfile
 from typing import TYPE_CHECKING, Callable
 from zoneinfo import ZoneInfo
 
@@ -229,12 +232,11 @@ class AisTrackIndex:
         return result
 
 
-def write_metadata_copy(recording: ShipRecording, match: dict, output_root: str | Path) -> Path:
-    """Write a TOML copy using the existing source_info vessel metadata format."""
-    target = (Path(output_root) / recording.ship_dir.parent.name / recording.ship_dir.name
-              / f"{recording.toml_path.stem}_ais.toml").resolve()
-    if target == recording.toml_path.resolve():
-        raise ValueError("Output path must differ from the source TOML")
+def update_metadata_file(recording: ShipRecording, match: dict) -> Path:
+    """Atomically update the source TOML using the existing vessel format."""
+    target = recording.toml_path.resolve()
+    if not match["matched"]:
+        return target
     original = recording.toml_path.read_bytes()
     metadata = tomli.loads(original.decode("utf-8-sig"))
     payload = original
@@ -252,11 +254,24 @@ def write_metadata_copy(recording: ShipRecording, match: dict, output_root: str 
             "min_distance_time": closest_time,
         })
         update_vessel_metadata(metadata, distance)
+        metadata["source_info"]["cut_source_name"] = recording.wav_path.name
         payload = tomli_w.dumps(metadata).encode("utf-8")
     tomli.loads(payload.decode("utf-8-sig"))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("xb") as stream:
-        stream.write(payload)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return target
 
 
@@ -264,7 +279,7 @@ def annotate_recordings(
     inputs: LoadedInputs, output_root: str | Path, *, max_gap_seconds: float = 300.0,
     skip_errors: bool = False, progress: Callable[[str], None] | None = None,
 ) -> pd.DataFrame:
-    """Create one metadata copy per recording and a CSV index of the results."""
+    """Update matched source TOMLs and write CSV/TXT/PNG overview reports."""
     import warnings
 
     if not np.isfinite(max_gap_seconds) or max_gap_seconds <= 0:
@@ -284,29 +299,46 @@ def annotate_recordings(
             match = index.match(interval, max_gap_seconds)
             match["source_toml"] = str(recording.toml_path)
             match["wav_path"] = str(recording.wav_path)
-            output = write_metadata_copy(recording, match, output_root)
-            results.append({"toml_file": str(recording.toml_path), "output_file": str(output), **match})
+            output = update_metadata_file(recording, match)
+            results.append({"toml_file": str(recording.toml_path), "output_file": str(output),
+                            "toml_updated": bool(match["matched"]), **match})
             if progress:
                 status = (
                     f"matched MMSI={match['mmsi']}, distance={match['distance_m']:.2f}m"
                     if match["matched"] else "unmatched (no suitable AIS positions)"
                 )
-                progress(f"[3/3 MATCH] Saved {number}/{total} ({number / total:.1%}): {output.name}; {status}")
+                action = "Updated" if match["matched"] else "Unchanged"
+                progress(f"[3/3 MATCH] {action} {number}/{total} ({number / total:.1%}): {output.name}; {status}")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             message = f"Failed to annotate {recording.toml_path}: {exc}"
-            if not skip_errors or isinstance(exc, FileExistsError):
+            if not skip_errors:
                 raise ValueError(message) from exc
             warnings.warn(message, stacklevel=2)
             results.append({"toml_file": str(recording.toml_path), "output_file": None,
+                            "wav_path": str(recording.wav_path), "toml_updated": False,
                             "matched": False, "error": str(exc)})
             if progress:
                 progress(f"[3/3 MATCH] Skipped {number}/{total} ({number / total:.1%}): {recording.toml_path}")
     summary = (
         pd.DataFrame(results) if results else
-        pd.DataFrame(columns=["toml_file", "output_file", "matched", "reason"])
+        pd.DataFrame(columns=["toml_file", "output_file", "wav_path", "matched", "toml_updated", "reason"])
     )
     Path(output_root).mkdir(parents=True, exist_ok=True)
     summary.to_csv(Path(output_root) / "ais_match_summary.csv", index=False, encoding="utf-8-sig")
     if progress:
+        progress("[3/3 MATCH] Writing WAV counts and distance violin plot")
+    from ship_ais_summary import write_overview_reports
+
+    wav_files = inputs.wav_files
+    if wav_files is None:
+        wav_files = [recording.wav_path for recording in inputs.ship_recordings]
+    overview = write_overview_reports(summary, wav_files, output_root)
+    summary.attrs["overview"] = overview
+    if progress:
         progress(f"[3/3 MATCH] Complete: summary saved to {Path(output_root) / 'ais_match_summary.csv'}")
+        progress(
+            f"[3/3 MATCH] WAVs: {overview['total_wav_files']}, "
+            f"matched: {overview['matched_wav_files']}, "
+            f"within 1 km: {overview['within_1km_wav_files']}"
+        )
     return summary

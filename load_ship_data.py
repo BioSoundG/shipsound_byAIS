@@ -1,4 +1,4 @@
-"""Load AIS/ship folders and write TOML copies with closest-vessel information."""
+"""Match ship recordings to AIS, update source TOMLs, and write overview reports."""
 
 from __future__ import annotations
 
@@ -64,6 +64,7 @@ class LoadedInputs:
     ais_files: list[Path]
     ais_data: pd.DataFrame
     ship_recordings: list[ShipRecording]
+    wav_files: list[Path] | None = None
 
 
 def _require_directory(folder: str | Path) -> Path:
@@ -228,6 +229,23 @@ def load_ship_recordings(
     return recordings
 
 
+def find_ship_wav_files(ship_wav_folder: str | Path) -> list[Path]:
+    """Find WAVs in dated ship folders, including those with no readable TOML."""
+    folder = _require_directory(ship_wav_folder)
+    paths = set()
+    for device_dir in folder.iterdir():
+        if not device_dir.is_dir() or not DEVICE_DATE_PATTERN.fullmatch(device_dir.name):
+            continue
+        for ship_dir in device_dir.iterdir():
+            if not ship_dir.is_dir() or not ship_dir.name.startswith("ship_"):
+                continue
+            paths.update(
+                path.resolve() for path in ship_dir.iterdir()
+                if path.is_file() and path.suffix.lower() == ".wav"
+            )
+    return sorted(paths)
+
+
 def load_inputs(
     ais_folder: str | Path, ship_wav_folder: str | Path, *, skip_errors: bool = False,
     progress: Callable[[str], None] | None = None,
@@ -236,9 +254,15 @@ def load_inputs(
     ais_folder = _require_directory(ais_folder)
     ship_wav_folder = _require_directory(ship_wav_folder)
     ais_files, ais_data = load_ais_folder(ais_folder, progress=progress)
+    if progress:
+        progress("[2/3 WAV/TOML] Counting WAV files, including folders without metadata")
+    wav_files = find_ship_wav_files(ship_wav_folder)
+    if progress:
+        progress(f"[2/3 WAV/TOML] Total WAV files: {len(wav_files)}")
     return LoadedInputs(
         ais_files, ais_data,
         load_ship_recordings(ship_wav_folder, skip_errors=skip_errors, progress=progress),
+        wav_files=wav_files,
     )
 
 
@@ -254,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "-o", "--output-dir", type=Path, default=Path("ais_matched_metadata"),
-        help="Destination for TOML copies and a summary CSV (default: ais_matched_metadata).",
+        help="Destination for CSV/TXT/PNG reports; source TOMLs are updated in place.",
     )
     parser.add_argument(
         "--max-interpolation-gap-seconds", type=float, default=300.0,
@@ -288,12 +312,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"AIS CSV files: {len(inputs.ais_files)}")
     print(f"AIS rows: {len(inputs.ais_data):,}")
     print(f"Ship recordings: {len(inputs.ship_recordings)}")
-    written = summary["output_file"].notna()
-    matched = summary["matched"].fillna(False).astype(bool)
+    updated = summary["toml_updated"].fillna(False).astype(bool)
     print(f"Device/date folders: {len({r.ship_dir.parent for r in inputs.ship_recordings})}")
-    print(f"TOML copies: {int(written.sum())}")
-    print(f"Matched vessels: {int(matched.sum())}")
-    print(f"Unmatched recordings: {int((written & ~matched).sum())}")
+    overview = summary.attrs["overview"]
+    print(f"Total WAV files: {overview['total_wav_files']}")
+    print(f"Updated TOML files: {int(updated.sum())}")
+    print(f"AIS-matched WAV files: {overview['matched_wav_files']}")
+    print(f"Matched WAV files within 1 km: {overview['within_1km_wav_files']}")
+    print(f"Unmatched or skipped WAV files: {overview['total_wav_files'] - overview['matched_wav_files']}")
     print(f"Output directory: {args.output_dir.resolve()}")
     return 0
 

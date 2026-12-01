@@ -195,7 +195,9 @@ class TestLoadShipData(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("AIS CSV files: 1", output.getvalue())
         self.assertIn("Ship recordings: 1", output.getvalue())
-        self.assertTrue((self.root / "matched" / "8782.240906" / "ship_1" / "ship_1_ais.toml").is_file())
+        self.assertTrue((self.root / "matched" / "ais_match_overview.txt").is_file())
+        self.assertTrue((self.root / "matched" / "distance_violin.png").is_file())
+        self.assertFalse(list((self.root / "matched").rglob("*.toml")))
 
     def test_cli_succeeds_with_empty_summary_when_all_ship_files_are_missing(self):
         self.write_ais()
@@ -208,10 +210,22 @@ class TestLoadShipData(unittest.TestCase):
             status = main(["-a", str(self.ais_dir), "-s", str(self.ship_root),
                            "-o", str(self.root / "matched")])
         self.assertEqual(status, 0)
-        self.assertIn("TOML copies: 0", output.getvalue())
+        self.assertIn("Updated TOML files: 0", output.getvalue())
+        self.assertIn("Total WAV files: 1", output.getvalue())
         summary = pd.read_csv(self.root / "matched" / "ais_match_summary.csv")
         self.assertTrue(summary.empty)
         self.assertIn("output_file", summary.columns)
+
+    def test_wav_inventory_includes_files_without_tomls(self):
+        self.write_ais()
+        self.write_ship()
+        missing = self.write_ship(ship="ship_2")
+        missing.unlink()
+        (missing.parent / "extra.WAV").write_bytes(b"unreadable but counted")
+        with self.assertWarnsRegex(UserWarning, "No metadata TOML"):
+            inputs = load_inputs(self.ais_dir, self.ship_root)
+        self.assertEqual(len(inputs.ship_recordings), 1)
+        self.assertEqual(len(inputs.wav_files), 3)
 
 
 if __name__ == "__main__":

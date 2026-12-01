@@ -1,4 +1,4 @@
-"""Tests for sample timing, AIS closest approach, and metadata copies."""
+"""Tests for sample timing, AIS closest approach, and source metadata updates."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -6,6 +6,7 @@ from datetime import date, datetime
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 import tomli
@@ -14,7 +15,7 @@ import tomli_w
 from load_ship_data import LoadedInputs, ShipRecording
 from ship_ais_matching import (
     AisTrackIndex, ClipInterval, annotate_recordings, organize_ais,
-    recording_interval, write_metadata_copy,
+    recording_interval, update_metadata_file,
 )
 
 
@@ -134,15 +135,17 @@ class TestShipAisMatching(unittest.TestCase):
         self.assertTrue(match["matched"])
         self.assertAlmostEqual(match["horizontal_distance_m"], 0, places=4)
 
-    def test_copy_uses_legacy_source_info_format_and_keeps_original_unchanged(self):
+    def test_overwrite_uses_legacy_source_info_format_and_supports_reruns(self):
         original = self.recording.toml_path.read_bytes()
         match = AisTrackIndex(self.frame([(431111111, 30, 0, 0.001)])).match(self.interval())
-        output = write_metadata_copy(self.recording, match, self.root / "output")
-        self.assertEqual(self.recording.toml_path.read_bytes(), original)
+        output = update_metadata_file(self.recording, match)
+        self.assertEqual(output, self.recording.toml_path)
+        self.assertNotEqual(self.recording.toml_path.read_bytes(), original)
         parsed = tomli.loads(output.read_text(encoding="utf-8-sig"))
         expected_source = deepcopy(self.recording.metadata["source_info"])
         expected_source.update({
             "category": 1,
+            "cut_source_name": "ship_1.wav",
             "sound_source": "Cargo(vessel_431111111)",
             "reliability": 2,
             "condition": f"Ship distance: {match['distance_m']:.2f}m",
@@ -154,15 +157,34 @@ class TestShipAisMatching(unittest.TestCase):
         self.assertEqual(parsed["source_info"], expected_source)
         self.assertEqual(parsed["observation_info"], self.recording.metadata["observation_info"])
         self.assertNotIn("ais_match", parsed)
-        with self.assertRaises(FileExistsError):
-            write_metadata_copy(self.recording, match, self.root / "output")
+        first = output.read_bytes()
+        self.assertEqual(update_metadata_file(self.recording, match), output)
+        self.assertEqual(output.read_bytes(), first)
+
+    def test_failed_atomic_replace_keeps_source_and_removes_temporary_file(self):
+        original = self.recording.toml_path.read_bytes()
+        match = AisTrackIndex(self.frame([(431111111, 30, 0, 0.001)])).match(self.interval())
+        with patch("ship_ais_matching.os.replace", side_effect=OSError("replace failed")):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                update_metadata_file(self.recording, match)
+        self.assertEqual(self.recording.toml_path.read_bytes(), original)
+        self.assertEqual(list(self.recording.ship_dir.glob("*.tmp")), [])
+
+    def test_overwrite_corrects_cut_source_name_after_filename_fallback(self):
+        metadata = deepcopy(self.recording.metadata)
+        metadata["source_info"]["cut_source_name"] = "wrong.wav"
+        self.recording.toml_path.write_text(tomli_w.dumps(metadata), encoding="utf-8")
+        match = AisTrackIndex(self.frame([(431111111, 30, 0, 0.001)])).match(self.interval())
+        output = update_metadata_file(self.recording, match)
+        source = tomli.loads(output.read_text(encoding="utf-8"))["source_info"]
+        self.assertEqual(source["cut_source_name"], "ship_1.wav")
 
     def test_copy_formats_closest_time_in_recording_timezone(self):
         self.recording.metadata["observation_info"]["date_info"]["time_zone"] = "JST"
         self.recording.metadata["source_info"]["mother_source_start_time"] = datetime(2024, 9, 6, 16)
         self.recording.toml_path.write_text(tomli_w.dumps(self.recording.metadata), encoding="utf-8")
         match = AisTrackIndex(self.frame([(431111111, 30, 0, 0.001)])).match(self.interval())
-        output = write_metadata_copy(self.recording, match, self.root / "output")
+        output = update_metadata_file(self.recording, match)
         parsed = tomli.loads(output.read_text(encoding="utf-8"))
         self.assertIn("min_distance_time: 2024-09-06T16:00:30", parsed["source_info"]["appendix"])
 
@@ -171,18 +193,21 @@ class TestShipAisMatching(unittest.TestCase):
             columns=["vessel_name", "vessel_type", "length"]
         )
         match = AisTrackIndex(data).match(self.interval())
-        output = write_metadata_copy(self.recording, match, self.root / "output")
+        output = update_metadata_file(self.recording, match)
         source = tomli.loads(output.read_text(encoding="utf-8"))["source_info"]
         self.assertEqual(source["sound_source"], "Unknown(Unknown)")
         self.assertIn("vessel_type: Unknown, length: Unknown, width: Unknown", source["appendix"])
 
-    def test_unmatched_copy_and_summary_explain_missing_ais(self):
+    def test_unmatched_source_is_unchanged_and_summary_explains_missing_ais(self):
+        original = self.recording.toml_path.read_bytes()
         inputs = LoadedInputs([], self.frame([]), [self.recording])
         summary = annotate_recordings(inputs, self.root / "output")
         output = Path(summary.iloc[0]["output_file"])
         parsed = tomli.loads(output.read_text(encoding="utf-8-sig"))
         self.assertEqual(parsed, self.recording.metadata)
-        self.assertEqual(output.read_bytes(), self.recording.toml_path.read_bytes())
+        self.assertEqual(output, self.recording.toml_path)
+        self.assertEqual(output.read_bytes(), original)
+        self.assertFalse(summary.iloc[0]["toml_updated"])
         self.assertFalse(summary.iloc[0]["matched"])
         self.assertIn("no_ais_positions", summary.iloc[0]["reason"])
         self.assertTrue((self.root / "output" / "ais_match_summary.csv").is_file())
