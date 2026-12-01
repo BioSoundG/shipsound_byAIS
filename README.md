@@ -177,6 +177,11 @@ ais_matched_metadata/
   ais_match_summary.csv
   ais_match_overview.txt
   distance_violin.png
+  vessel_routes_overview.png
+  routes/
+    8782.240906/
+      ship_1/
+        ship_1_route.png
 ```
 
 Matched source TOMLs are overwritten in their original folders, using the same
@@ -207,10 +212,24 @@ their smallest matched distance is used for the distance distribution and
 threshold count. Distances include recording depth, as in the existing pipeline.
 
 `distance_violin.png` shows the matched WAV distances in kilometers and marks the
-1 km threshold. When no WAVs match it shows an empty-data message; single or
-constant distances are shown as a point/line because a density cannot be
-estimated. The plot is written without a graphical desktop and can run on HPC
-servers.
+1 km threshold. Every WAV distance is drawn as a point in front of a translucent
+violin density. Points have deterministic horizontal jitter to show overlaps;
+their distance values are unchanged. When no WAVs match it shows an empty-data
+message; single or constant distances are shown as points/line because a density
+cannot be estimated. The plot is written without a graphical desktop and can
+run on HPC servers.
+
+`vessel_routes_overview.png` shows matched vessel routes, recording positions
+(stars), and closest-approach vessel positions (red X marks) in longitude and
+latitude. Individual plots are saved under
+`routes/<device ID.YYMMDD>/<ship folder>/<TOML stem>_route.png`. Each individual
+plot also shows observed AIS fixes, a dashed line to the recording position,
+clip times, closest-approach time, MMSI, and distance. Routes are clipped to the
+audio interval, including interpolated boundary positions. Gaps longer than
+`--max-interpolation-gap-seconds` are not connected. Closest positions come from
+the same AIS matching result used to update the TOML. The CSV's `route_plot_file`
+column links each matched result to its individual plot. With no matches, an
+overview containing an empty-data message is still produced.
 
 To use the matching stage from Python:
 

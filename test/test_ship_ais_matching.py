@@ -211,6 +211,8 @@ class TestShipAisMatching(unittest.TestCase):
         self.assertFalse(summary.iloc[0]["matched"])
         self.assertIn("no_ais_positions", summary.iloc[0]["reason"])
         self.assertTrue((self.root / "output" / "ais_match_summary.csv").is_file())
+        self.assertIsNone(summary.iloc[0]["route_plot_file"])
+        self.assertTrue((self.root / "output" / "vessel_routes_overview.png").is_file())
 
 
     def test_multiple_date_folders_keep_separate_matches_and_output_paths(self):
@@ -229,6 +231,8 @@ class TestShipAisMatching(unittest.TestCase):
         self.assertEqual(summary["mmsi"].tolist(), [431111111, 432222222])
         self.assertEqual(summary["output_file"].nunique(), 2)
         for value in summary["output_file"]:
+            self.assertTrue(Path(value).is_file())
+        for value in summary["route_plot_file"]:
             self.assertTrue(Path(value).is_file())
 
 

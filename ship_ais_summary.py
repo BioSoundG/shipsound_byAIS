@@ -42,17 +42,23 @@ def _write_violin(distances: np.ndarray, target: Path, within_1km: int) -> None:
         for body in violin["bodies"]:
             body.set_facecolor("#238b8e")
             body.set_edgecolor("#146568")
-            body.set_alpha(0.65)
+            body.set_alpha(0.22)
+            body.set_zorder(1)
         for name in ("cmedians", "cbars", "cmins", "cmaxes"):
             violin[name].set_color("#146568")
+            violin[name].set_alpha(0.55)
+            violin[name].set_zorder(2)
     elif len(values):
         # A single/constant value has no estimable KDE; show the measured distance.
-        axes.hlines(values[0], 0.8, 1.2, color="#146568", linewidth=3)
-        axes.scatter([1], [values[0]], color="#146568", s=35, zorder=3)
+        axes.hlines(values[0], 0.8, 1.2, color="#146568", linewidth=2, alpha=0.5, zorder=2)
     else:
         axes.text(0.5, 0.45, "No AIS-matched distances", transform=axes.transAxes,
                   ha="center", va="center", color="#64748b", fontsize=12)
-    axes.axhline(1.0, color="#b85c25", linestyle="--", linewidth=1.5, label="1 km")
+    if len(values):
+        jitter = np.random.default_rng(0).uniform(-0.12, 0.12, size=len(values))
+        axes.scatter(1 + jitter, values, s=14, color="#146568", alpha=0.65,
+                     edgecolors="white", linewidths=0.25, zorder=3, label="Individual WAVs")
+    axes.axhline(1.0, color="#b85c25", linestyle="--", linewidth=1.5, label="1 km", zorder=2)
     axes.set_ylim(0, max(1.2, float(np.max(values)) * 1.1) if len(values) else 1.2)
     axes.legend(loc="upper right", frameon=False)
     figure.text(0.13, 0.035, f"Matched WAVs: {len(values):,}     Within 1 km: {within_1km:,}",

@@ -324,6 +324,12 @@ def annotate_recordings(
         pd.DataFrame(columns=["toml_file", "output_file", "wav_path", "matched", "toml_updated", "reason"])
     )
     Path(output_root).mkdir(parents=True, exist_ok=True)
+    from ship_ais_routes import write_route_plots
+
+    tracks = {int(rows["mmsi"].iloc[0]): rows for rows, _, _, _ in index.tracks}
+    summary["route_plot_file"] = write_route_plots(
+        summary, tracks, output_root, max_gap_seconds=max_gap_seconds, progress=progress,
+    )
     summary.to_csv(Path(output_root) / "ais_match_summary.csv", index=False, encoding="utf-8-sig")
     if progress:
         progress("[3/3 MATCH] Writing WAV counts and distance violin plot")
