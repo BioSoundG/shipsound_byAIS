@@ -101,10 +101,11 @@ class TestLoadShipData(unittest.TestCase):
     def test_missing_wav_reports_metadata_path(self):
         path = self.write_ship()
         path.with_suffix(".wav").unlink()
-        with self.assertRaises(ValueError) as caught:
-            load_ship_recordings(self.ship_root)
-        self.assertIn(str(path), str(caught.exception))
-        self.assertIn("Paired WAV", str(caught.exception))
+        self.write_ship(ship="ship_2")
+        with self.assertWarnsRegex(UserWarning, "No WAV files found") as caught:
+            recordings = load_ship_recordings(self.ship_root)
+        self.assertIn(str(path.parent), str(caught.warning))
+        self.assertEqual([r.ship_dir.name for r in recordings], ["ship_2"])
 
     def test_missing_declared_wav_uses_same_stem_with_warning(self):
         path = self.write_ship()
@@ -127,15 +128,18 @@ class TestLoadShipData(unittest.TestCase):
         path = self.write_ship()
         path.with_suffix(".wav").rename(path.parent / "first.wav")
         sf.write(str(path.parent / "second.wav"), np.zeros(80), 8000)
-        with self.assertRaisesRegex(ValueError, "Paired WAV"):
-            load_ship_recordings(self.ship_root)
+        self.write_ship(ship="ship_2")
+        with self.assertWarnsRegex(UserWarning, "Paired WAV") as caught:
+            recordings = load_ship_recordings(self.ship_root)
+        self.assertIn(str(path), str(caught.warning))
+        self.assertEqual([r.ship_dir.name for r in recordings], ["ship_2"])
 
     def test_skip_errors_keeps_valid_ship_and_reports_missing_wav(self):
         self.write_ais()
         path = self.write_ship()
         path.with_suffix(".wav").unlink()
         self.write_ship(ship="ship_2")
-        with self.assertWarnsRegex(UserWarning, "Skipping ship recording"):
+        with self.assertWarnsRegex(UserWarning, "Skipping ship directory"):
             loaded = load_inputs(self.ais_dir, self.ship_root, skip_errors=True)
         self.assertEqual(len(loaded.ship_recordings), 1)
         self.assertEqual(loaded.ship_recordings[0].ship_dir.name, "ship_2")
@@ -156,8 +160,11 @@ class TestLoadShipData(unittest.TestCase):
     def test_missing_toml_is_reported(self):
         path = self.write_ship()
         path.unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "No metadata TOML"):
-            load_ship_recordings(self.ship_root)
+        self.write_ship(ship="ship_2")
+        with self.assertWarnsRegex(UserWarning, "No metadata TOML") as caught:
+            recordings = load_ship_recordings(self.ship_root)
+        self.assertIn(str(path.parent), str(caught.warning))
+        self.assertEqual([r.ship_dir.name for r in recordings], ["ship_2"])
 
     def test_invalid_directory_date_is_reported(self):
         self.write_ship("8782.240231")
@@ -167,8 +174,8 @@ class TestLoadShipData(unittest.TestCase):
     def test_empty_and_missing_folders_are_reported(self):
         with self.assertRaises(FileNotFoundError):
             load_ais_folder(self.ais_dir)
-        with self.assertRaises(FileNotFoundError):
-            load_ship_recordings(self.ship_root)
+        with self.assertWarnsRegex(UserWarning, "No ship WAV/TOML pairs"):
+            self.assertEqual(load_ship_recordings(self.ship_root), [])
         with self.assertRaises(NotADirectoryError):
             load_inputs(self.root / "missing", self.ship_root)
 
@@ -189,6 +196,22 @@ class TestLoadShipData(unittest.TestCase):
         self.assertIn("AIS CSV files: 1", output.getvalue())
         self.assertIn("Ship recordings: 1", output.getvalue())
         self.assertTrue((self.root / "matched" / "8782.240906" / "ship_1" / "ship_1_ais.toml").is_file())
+
+    def test_cli_succeeds_with_empty_summary_when_all_ship_files_are_missing(self):
+        self.write_ais()
+        missing_wav = self.write_ship()
+        missing_wav.with_suffix(".wav").unlink()
+        missing_toml = self.write_ship(ship="ship_2")
+        missing_toml.unlink()
+        output = io.StringIO()
+        with self.assertWarns(UserWarning), contextlib.redirect_stdout(output):
+            status = main(["-a", str(self.ais_dir), "-s", str(self.ship_root),
+                           "-o", str(self.root / "matched")])
+        self.assertEqual(status, 0)
+        self.assertIn("TOML copies: 0", output.getvalue())
+        summary = pd.read_csv(self.root / "matched" / "ais_match_summary.csv")
+        self.assertTrue(summary.empty)
+        self.assertIn("output_file", summary.columns)
 
 
 if __name__ == "__main__":

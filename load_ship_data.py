@@ -132,6 +132,8 @@ def _load_ship_recording(
         if not wav_path.is_file():
             raise FileNotFoundError(f"Paired WAV file does not exist: {wav_path}")
         info = sf.info(str(wav_path))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Failed to load ship metadata/WAV {toml_path}: {exc}") from exc
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         raise ValueError(f"Failed to load ship metadata/WAV {toml_path}: {exc}") from exc
 
@@ -151,7 +153,7 @@ def _load_ship_recording(
 def load_ship_recordings(
     ship_wav_folder: str | Path, *, skip_errors: bool = False
 ) -> list[ShipRecording]:
-    """Load <device ID>.<YYMMDD>/ship_*/<metadata>.toml and its paired WAV."""
+    """Load WAV/TOML pairs, warning and skipping missing files by default."""
     folder = _require_directory(ship_wav_folder)
     recordings = []
     for device_dir in sorted(folder.iterdir()):
@@ -174,15 +176,19 @@ def load_ship_recordings(
             )
             if not toml_paths:
                 message = f"No metadata TOML found in ship directory: {ship_dir}"
-                if not skip_errors:
-                    raise FileNotFoundError(message)
                 warnings.warn(f"Skipping ship directory: {message}", stacklevel=2)
+                continue
+            if not any(path.is_file() and path.suffix.lower() == ".wav" for path in ship_dir.iterdir()):
+                warnings.warn(f"Skipping ship directory: No WAV files found in: {ship_dir}", stacklevel=2)
                 continue
             for toml_path in toml_paths:
                 try:
                     recording = _load_ship_recording(
                         toml_path, match["device_id"], recording_date
                     )
+                except FileNotFoundError as exc:
+                    warnings.warn(f"Skipping ship recording: {exc}", stacklevel=2)
+                    continue
                 except (OSError, ValueError) as exc:
                     if not skip_errors:
                         raise
@@ -191,8 +197,9 @@ def load_ship_recordings(
                 recordings.append(recording)
 
     if not recordings:
-        raise FileNotFoundError(
-            f"No ship WAV/TOML pairs found under <device ID>.<YYMMDD>/ship_* in: {folder}"
+        warnings.warn(
+            f"No ship WAV/TOML pairs found under <device ID>.<YYMMDD>/ship_* in: {folder}",
+            stacklevel=2,
         )
     return recordings
 
@@ -229,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--skip-errors", action="store_true",
-        help="Skip unreadable ship recordings with warnings; AIS errors still stop processing.",
+        help="Also skip malformed or unreadable ship recordings; missing files are always skipped.",
     )
     args = parser.parse_args(argv)
     try:

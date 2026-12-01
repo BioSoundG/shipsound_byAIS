@@ -286,7 +286,10 @@ def annotate_recordings(
             warnings.warn(message, stacklevel=2)
             results.append({"toml_file": str(recording.toml_path), "output_file": None,
                             "matched": False, "error": str(exc)})
-    summary = pd.DataFrame(results)
+    summary = (
+        pd.DataFrame(results) if results else
+        pd.DataFrame(columns=["toml_file", "output_file", "matched", "reason"])
+    )
     Path(output_root).mkdir(parents=True, exist_ok=True)
     summary.to_csv(Path(output_root) / "ais_match_summary.csv", index=False, encoding="utf-8-sig")
     return summary

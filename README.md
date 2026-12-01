@@ -114,10 +114,12 @@ duration. WAVs are paired using `source_info.cut_source_name`, falling back to
 the TOML filename with a `.wav` extension when that field is absent. If the
 declared WAV is missing but the same-stem WAV exists, it is used with a warning;
 otherwise, a folder containing exactly one TOML and one WAV can also be paired
-with a warning. The original metadata is retained. Invalid inputs or missing
-WAV/TOML pairs stop processing with the affected path. Add `--skip-errors` (or
-`skip_errors=True` when calling `load_inputs`) to warn and continue past unreadable
-ship recordings; AIS read errors still stop processing.
+with a warning. The original metadata is retained. Missing TOMLs, missing WAVs,
+and missing paired WAVs are always reported with a warning and skipped, without
+requiring `--skip-errors`. If every recording is skipped, processing completes
+with zero TOML copies and an empty summary CSV. Add `--skip-errors` (or
+`skip_errors=True` when calling `load_inputs`) to also warn and continue past
+malformed TOMLs or unreadable recordings; AIS read errors still stop processing.
 
 WAV headers are read initially to avoid loading large recordings into memory.
 For subsequent processing, import `load_inputs` and read samples as needed:
