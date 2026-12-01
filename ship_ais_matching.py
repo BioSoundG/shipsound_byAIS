@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -262,16 +262,23 @@ def write_metadata_copy(recording: ShipRecording, match: dict, output_root: str 
 
 def annotate_recordings(
     inputs: LoadedInputs, output_root: str | Path, *, max_gap_seconds: float = 300.0,
-    skip_errors: bool = False,
+    skip_errors: bool = False, progress: Callable[[str], None] | None = None,
 ) -> pd.DataFrame:
     """Create one metadata copy per recording and a CSV index of the results."""
     import warnings
 
     if not np.isfinite(max_gap_seconds) or max_gap_seconds <= 0:
         raise ValueError("max_gap_seconds must be finite and positive")
+    if progress:
+        progress(f"[3/3 MATCH] Organizing {len(inputs.ais_data):,} AIS rows by vessel/time")
     index = AisTrackIndex(inputs.ais_data)
+    total = len(inputs.ship_recordings)
+    if progress:
+        progress(f"[3/3 MATCH] Ready: {len(index.tracks)} vessel tracks, {total} recordings")
     results = []
-    for recording in inputs.ship_recordings:
+    for number, recording in enumerate(inputs.ship_recordings, start=1):
+        if progress:
+            progress(f"[3/3 MATCH] Processing {number}/{total}: {recording.toml_path}")
         try:
             interval = recording_interval(recording)
             match = index.match(interval, max_gap_seconds)
@@ -279,6 +286,12 @@ def annotate_recordings(
             match["wav_path"] = str(recording.wav_path)
             output = write_metadata_copy(recording, match, output_root)
             results.append({"toml_file": str(recording.toml_path), "output_file": str(output), **match})
+            if progress:
+                status = (
+                    f"matched MMSI={match['mmsi']}, distance={match['distance_m']:.2f}m"
+                    if match["matched"] else "unmatched (no suitable AIS positions)"
+                )
+                progress(f"[3/3 MATCH] Saved {number}/{total} ({number / total:.1%}): {output.name}; {status}")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             message = f"Failed to annotate {recording.toml_path}: {exc}"
             if not skip_errors or isinstance(exc, FileExistsError):
@@ -286,10 +299,14 @@ def annotate_recordings(
             warnings.warn(message, stacklevel=2)
             results.append({"toml_file": str(recording.toml_path), "output_file": None,
                             "matched": False, "error": str(exc)})
+            if progress:
+                progress(f"[3/3 MATCH] Skipped {number}/{total} ({number / total:.1%}): {recording.toml_path}")
     summary = (
         pd.DataFrame(results) if results else
         pd.DataFrame(columns=["toml_file", "output_file", "matched", "reason"])
     )
     Path(output_root).mkdir(parents=True, exist_ok=True)
     summary.to_csv(Path(output_root) / "ais_match_summary.csv", index=False, encoding="utf-8-sig")
+    if progress:
+        progress(f"[3/3 MATCH] Complete: summary saved to {Path(output_root) / 'ais_match_summary.csv'}")
     return summary

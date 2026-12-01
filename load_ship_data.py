@@ -8,7 +8,7 @@ import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -73,7 +73,9 @@ def _require_directory(folder: str | Path) -> Path:
     return path
 
 
-def load_ais_folder(ais_folder: str | Path) -> tuple[list[Path], pd.DataFrame]:
+def load_ais_folder(
+    ais_folder: str | Path, *, progress: Callable[[str], None] | None = None,
+) -> tuple[list[Path], pd.DataFrame]:
     """Read CSVs directly inside the AIS folder, preserving every input row."""
     folder = _require_directory(ais_folder)
     csv_paths = sorted(
@@ -84,7 +86,11 @@ def load_ais_folder(ais_folder: str | Path) -> tuple[list[Path], pd.DataFrame]:
         raise FileNotFoundError(f"No AIS CSV files found in: {folder}")
 
     frames = []
-    for csv_path in csv_paths:
+    if progress:
+        progress(f"[1/3 AIS] Found {len(csv_paths)} CSV files in {folder}")
+    for number, csv_path in enumerate(csv_paths, start=1):
+        if progress:
+            progress(f"[1/3 AIS] Reading {number}/{len(csv_paths)}: {csv_path.name}")
         try:
             frame = read_ais(str(csv_path))
             required_columns = {"mmsi", "dt_pos_utc", "latitude", "longitude"}
@@ -96,7 +102,10 @@ def load_ais_folder(ais_folder: str | Path) -> tuple[list[Path], pd.DataFrame]:
         frame["source_csv"] = str(csv_path)
         frames.append(frame)
 
-    return csv_paths, pd.concat(frames, ignore_index=True, sort=False)
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    if progress:
+        progress(f"[1/3 AIS] Complete: {len(csv_paths)} files, {len(combined):,} rows")
+    return csv_paths, combined
 
 
 def _load_ship_recording(
@@ -151,14 +160,19 @@ def _load_ship_recording(
 
 
 def load_ship_recordings(
-    ship_wav_folder: str | Path, *, skip_errors: bool = False
+    ship_wav_folder: str | Path, *, skip_errors: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> list[ShipRecording]:
     """Load WAV/TOML pairs, warning and skipping missing files by default."""
     folder = _require_directory(ship_wav_folder)
     recordings = []
-    for device_dir in sorted(folder.iterdir()):
-        if not device_dir.is_dir():
-            continue
+    if progress:
+        progress(f"[2/3 WAV/TOML] Scanning device/date folders in {folder}")
+    device_dirs = sorted(
+        path for path in folder.iterdir()
+        if path.is_dir() and DEVICE_DATE_PATTERN.fullmatch(path.name)
+    )
+    for date_number, device_dir in enumerate(device_dirs, start=1):
         match = DEVICE_DATE_PATTERN.fullmatch(device_dir.name)
         if match is None:
             continue
@@ -167,9 +181,15 @@ def load_ship_recordings(
         except ValueError as exc:
             raise ValueError(f"Invalid recording date in directory: {device_dir}") from exc
 
-        for ship_dir in sorted(device_dir.iterdir()):
-            if not ship_dir.is_dir() or not ship_dir.name.startswith("ship_"):
-                continue
+        ship_dirs = sorted(
+            path for path in device_dir.iterdir()
+            if path.is_dir() and path.name.startswith("ship_")
+        )
+        if progress:
+            progress(f"[2/3 WAV/TOML] Date {date_number}/{len(device_dirs)}: {device_dir.name} ({len(ship_dirs)} ship folders)")
+        for ship_number, ship_dir in enumerate(ship_dirs, start=1):
+            if progress:
+                progress(f"[2/3 WAV/TOML] Reading {ship_number}/{len(ship_dirs)}: {device_dir.name}/{ship_dir.name}")
             toml_paths = sorted(
                 path for path in ship_dir.iterdir()
                 if path.is_file() and path.suffix.lower() == ".toml"
@@ -182,6 +202,8 @@ def load_ship_recordings(
                 warnings.warn(f"Skipping ship directory: No WAV files found in: {ship_dir}", stacklevel=2)
                 continue
             for toml_path in toml_paths:
+                if progress:
+                    progress(f"[2/3 WAV/TOML] Metadata: {toml_path.name}")
                 try:
                     recording = _load_ship_recording(
                         toml_path, match["device_id"], recording_date
@@ -201,18 +223,22 @@ def load_ship_recordings(
             f"No ship WAV/TOML pairs found under <device ID>.<YYMMDD>/ship_* in: {folder}",
             stacklevel=2,
         )
+    if progress:
+        progress(f"[2/3 WAV/TOML] Complete: {len(recordings)} recordings loaded")
     return recordings
 
 
 def load_inputs(
-    ais_folder: str | Path, ship_wav_folder: str | Path, *, skip_errors: bool = False
+    ais_folder: str | Path, ship_wav_folder: str | Path, *, skip_errors: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> LoadedInputs:
     """Load both input folders; waveforms can then be read per recording."""
     ais_folder = _require_directory(ais_folder)
     ship_wav_folder = _require_directory(ship_wav_folder)
-    ais_files, ais_data = load_ais_folder(ais_folder)
+    ais_files, ais_data = load_ais_folder(ais_folder, progress=progress)
     return LoadedInputs(
-        ais_files, ais_data, load_ship_recordings(ship_wav_folder, skip_errors=skip_errors)
+        ais_files, ais_data,
+        load_ship_recordings(ship_wav_folder, skip_errors=skip_errors, progress=progress),
     )
 
 
@@ -239,14 +265,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Also skip malformed or unreadable ship recordings; missing files are always skipped.",
     )
     args = parser.parse_args(argv)
+
+    def report_progress(message: str) -> None:
+        print(message, flush=True)
+
     try:
         from ship_ais_matching import annotate_recordings
 
-        inputs = load_inputs(args.ais_folder, args.ship_wav_folder, skip_errors=args.skip_errors)
+        inputs = load_inputs(
+            args.ais_folder, args.ship_wav_folder, skip_errors=args.skip_errors,
+            progress=report_progress,
+        )
         summary = annotate_recordings(
             inputs, args.output_dir,
             max_gap_seconds=args.max_interpolation_gap_seconds,
             skip_errors=args.skip_errors,
+            progress=report_progress,
         )
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Error: {exc}\n")

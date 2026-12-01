@@ -121,6 +121,13 @@ with zero TOML copies and an empty summary CSV. Add `--skip-errors` (or
 `skip_errors=True` when calling `load_inputs`) to also warn and continue past
 malformed TOMLs or unreadable recordings; AIS read errors still stop processing.
 
+The command prints progress for AIS CSV reading, WAV/TOML folder loading, and
+AIS matching/TOML output. It shows the current file or folder and item counts;
+matching also reports completion percentage, MMSI/distance, or unmatched status.
+Messages are flushed immediately so they remain visible in terminals and job
+logs without additional flags. Python callers can receive the same messages
+by passing a `progress` callback to `load_inputs` and `annotate_recordings`.
+
 WAV headers are read initially to avoid loading large recordings into memory.
 For subsequent processing, import `load_inputs` and read samples as needed:
 
