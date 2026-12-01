@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from scipy.stats import gaussian_kde
 
 
 def matched_wav_distances(summary: pd.DataFrame) -> pd.DataFrame:
@@ -23,12 +25,14 @@ def matched_wav_distances(summary: pd.DataFrame) -> pd.DataFrame:
     return rows.sort_values("distance_m", kind="stable").drop_duplicates("wav_path").reset_index(drop=True)
 
 
-def _write_violin(distances: np.ndarray, target: Path, within_1km: int) -> None:
+def _write_violin(
+    distances: np.ndarray, target: Path, within_1km: int, *, log_scale: bool = False,
+) -> None:
     figure = Figure(figsize=(6.5, 6), dpi=180)
     FigureCanvasAgg(figure)
     axes = figure.subplots()
     axes.set_title("Closest vessel distance", loc="left", fontsize=15, fontweight="bold", pad=18)
-    axes.set_ylabel("Distance to vessel (km)")
+    axes.set_ylabel("Distance to vessel (km, log scale)" if log_scale else "Distance to vessel (km)")
     axes.set_xticks([1])
     axes.set_xticklabels(["AIS-matched WAVs"])
     axes.set_xlim(0.45, 1.55)
@@ -36,9 +40,30 @@ def _write_violin(distances: np.ndarray, target: Path, within_1km: int) -> None:
     axes.grid(axis="y", color="#e5e7eb", linewidth=0.8)
     axes.spines[["top", "right"]].set_visible(False)
     values = distances / 1000.0
+    total = len(values)
+    omitted = 0
+    if log_scale:
+        omitted = int(np.count_nonzero(values <= 0))
+        values = values[values > 0]
+        axes.set_yscale("log")
+        # Fix positive bounds before adding constant-value collections so
+        # Matplotlib does not try to autoscale an incomplete logarithmic axis.
+        lower = min(float(values.min()) / 1.3, 0.5) if len(values) else 0.1
+        upper = max(float(values.max()) * 1.3, 1.3) if len(values) else 10.0
+        axes.set_ylim(10 ** np.floor(np.log10(lower)), 10 ** np.ceil(np.log10(upper)))
     if len(values) >= 2 and not np.allclose(values, values[0]):
-        violin = axes.violinplot(values, positions=[1], widths=0.65, showmedians=True,
-                                 showextrema=True, points=150)
+        if log_scale:
+            # Estimate density per logarithmic unit, then plot at physical km values.
+            log_values = np.log10(values)
+            grid = np.linspace(log_values.min(), log_values.max(), 150)
+            stats = {"coords": 10 ** grid, "vals": gaussian_kde(log_values)(grid),
+                     "mean": np.mean(values), "median": np.median(values),
+                     "min": np.min(values), "max": np.max(values)}
+            violin = axes.violin([stats], positions=[1], widths=0.65,
+                                 showmedians=True, showextrema=True)
+        else:
+            violin = axes.violinplot(values, positions=[1], widths=0.65, showmedians=True,
+                                     showextrema=True, points=150)
         for body in violin["bodies"]:
             body.set_facecolor("#238b8e")
             body.set_edgecolor("#146568")
@@ -52,18 +77,23 @@ def _write_violin(distances: np.ndarray, target: Path, within_1km: int) -> None:
         # A single/constant value has no estimable KDE; show the measured distance.
         axes.hlines(values[0], 0.8, 1.2, color="#146568", linewidth=2, alpha=0.5, zorder=2)
     else:
-        axes.text(0.5, 0.45, "No AIS-matched distances", transform=axes.transAxes,
+        message = "No positive AIS-matched distances" if log_scale else "No AIS-matched distances"
+        axes.text(0.5, 0.45, message, transform=axes.transAxes,
                   ha="center", va="center", color="#64748b", fontsize=12)
     if len(values):
         jitter = np.random.default_rng(0).uniform(-0.12, 0.12, size=len(values))
         axes.scatter(1 + jitter, values, s=14, color="#146568", alpha=0.65,
                      edgecolors="white", linewidths=0.25, zorder=3, label="Individual WAVs")
     axes.axhline(1.0, color="#b85c25", linestyle="--", linewidth=1.5, label="1 km", zorder=2)
-    axes.set_ylim(0, max(1.2, float(np.max(values)) * 1.1) if len(values) else 1.2)
+    if not log_scale:
+        axes.set_ylim(0, max(1.2, float(np.max(values)) * 1.1) if len(values) else 1.2)
     axes.legend(loc="upper right", frameon=False)
-    figure.text(0.13, 0.035, f"Matched WAVs: {len(values):,}     Within 1 km: {within_1km:,}",
+    figure.text(0.13, 0.05 if omitted else 0.035, f"Matched WAVs: {total:,}     Within 1 km: {within_1km:,}",
                 fontsize=10, color="#334155")
-    figure.subplots_adjust(left=0.14, right=0.95, bottom=0.15, top=0.88)
+    if omitted:
+        figure.text(0.13, 0.02, f"Zero distances omitted from log plot: {omitted:,}",
+                    fontsize=8, color="#64748b")
+    figure.subplots_adjust(left=0.14, right=0.95, bottom=0.17 if omitted else 0.15, top=0.88)
     figure.savefig(target, facecolor="white")
     figure.clear()
 
@@ -102,4 +132,30 @@ def write_overview_reports(
     )
     (folder / "ais_match_overview.txt").write_text(text, encoding="utf-8")
     _write_violin(distances, folder / "distance_violin.png", within_1km)
+    _write_violin(distances, folder / "distance_violin_log.png", within_1km, log_scale=True)
     return counts
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Regenerate the distance plots from an existing matching summary CSV."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("-i", "--summary-csv", required=True, type=Path)
+    parser.add_argument("-o", "--output-dir", type=Path,
+                        help="Defaults to the directory containing the summary CSV.")
+    args = parser.parse_args(argv)
+    folder = args.output_dir if args.output_dir is not None else args.summary_csv.parent
+    try:
+        summary = pd.read_csv(args.summary_csv)
+        distances = matched_wav_distances(summary)["distance_m"].to_numpy(dtype=float)
+        folder.mkdir(parents=True, exist_ok=True)
+        within_1km = int(np.count_nonzero(distances <= 1000.0))
+        _write_violin(distances, folder / "distance_violin.png", within_1km)
+        _write_violin(distances, folder / "distance_violin_log.png", within_1km, log_scale=True)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+    print(f"Distance plots saved to: {folder.resolve()}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

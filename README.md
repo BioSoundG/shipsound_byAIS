@@ -177,6 +177,7 @@ ais_matched_metadata/
   ais_match_summary.csv
   ais_match_overview.txt
   distance_violin.png
+  distance_violin_log.png
   vessel_routes_overview.png
   routes/
     8782.240906/
@@ -218,6 +219,21 @@ their distance values are unchanged. When no WAVs match it shows an empty-data
 message; single or constant distances are shown as points/line because a density
 cannot be estimated. The plot is written without a graphical desktop and can
 run on HPC servers.
+
+`distance_violin_log.png` adds the same distribution with a logarithmic distance
+axis. Its violin density is estimated in log10 distance space, while points and
+labels retain the physical distances in kilometers. Zero distances are omitted
+from this plot and their count is noted in the figure; TXT/CSV counts and the
+linear plot still include them. Both plots are generated automatically.
+
+To regenerate the two distance plots from an existing matching summary CSV:
+
+```bash
+python ship_ais_summary.py -i ais_matched_metadata/ais_match_summary.csv
+```
+
+The plots are saved beside the input CSV, or to the directory given with `-o`.
+This command uses the existing matching results and writes only the two PNGs.
 
 `vessel_routes_overview.png` shows matched vessel routes, recording positions
 (stars), and closest-approach vessel positions (red X marks) in longitude and
